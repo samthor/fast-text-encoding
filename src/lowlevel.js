@@ -42,37 +42,42 @@ export function decodeFallback(bytes) {
       pendingIndex = 0;
     }
 
-    // The native TextDecoder will generate "REPLACEMENT CHARACTER" where the
-    // input data is invalid. Here, we blindly parse the data even if it's
-    // wrong: e.g., if a 3-byte sequence doesn't have two valid continuations.
-
     var byte1 = bytes[inputIndex++];
-    if ((byte1 & 0x80) === 0) {  // 1-byte or null
+    if (byte1 < 0x80) {
       pending[pendingIndex++] = byte1;
-    } else if ((byte1 & 0xe0) === 0xc0) {  // 2-byte
-      var byte2 = bytes[inputIndex++] & 0x3f;
-      pending[pendingIndex++] = ((byte1 & 0x1f) << 6) | byte2;
-    } else if ((byte1 & 0xf0) === 0xe0) {  // 3-byte
-      var byte2 = bytes[inputIndex++] & 0x3f;
-      var byte3 = bytes[inputIndex++] & 0x3f;
-      pending[pendingIndex++] = ((byte1 & 0x1f) << 12) | (byte2 << 6) | byte3;
-    } else if ((byte1 & 0xf8) === 0xf0) {  // 4-byte
-      var byte2 = bytes[inputIndex++] & 0x3f;
-      var byte3 = bytes[inputIndex++] & 0x3f;
-      var byte4 = bytes[inputIndex++] & 0x3f;
-
-      // this can be > 0xffff, so possibly generate surrogates
-      var codepoint = ((byte1 & 0x07) << 0x12) | (byte2 << 0x0c) | (byte3 << 0x06) | byte4;
-      if (codepoint > 0xffff) {
-        // codepoint &= ~0x10000;
-        codepoint -= 0x10000;
-        pending[pendingIndex++] = (codepoint >>> 10) & 0x3ff | 0xd800;
-        codepoint = 0xdc00 | codepoint & 0x3ff;
-      }
-      pending[pendingIndex++] = codepoint;
-    } else {
-      // invalid initial byte
+      continue;
     }
+    if (byte1 < 0xc2 || byte1 > 0xf4) {
+      pending[pendingIndex++] = 0xfffd;
+      continue;
+    }
+
+    var needed = byte1 < 0xe0 ? 1 : byte1 < 0xf0 ? 2 : 3;
+    var codepoint = byte1 & (0x3f >>> needed);
+
+    // Restrict the first continuation to exclude overlong sequences,
+    // surrogates and code points above U+10FFFF.
+    var lower = byte1 === 0xe0 ? 0xa0 : byte1 === 0xf0 ? 0x90 : 0x80;
+    var upper = byte1 === 0xed ? 0x9f : byte1 === 0xf4 ? 0x8f : 0xbf;
+    while (needed--) {
+      var next = bytes[inputIndex];
+      if (!(next >= lower && next <= upper)) {
+        // Replace the valid prefix, leaving any offending byte for the next pass.
+        codepoint = 0xfffd;
+        break;
+      }
+      ++inputIndex;
+      codepoint = (codepoint << 6) | (next & 0x3f);
+      lower = 0x80;
+      upper = 0xbf;
+    }
+
+    if (codepoint > 0xffff) {
+      codepoint -= 0x10000;
+      pending[pendingIndex++] = (codepoint >>> 10) | 0xd800;
+      codepoint = 0xdc00 | codepoint & 0x3ff;
+    }
+    pending[pendingIndex++] = codepoint;
   }
 }
 
@@ -91,17 +96,13 @@ export function encodeFallback(string) {
 
   while (pos < len) {
     var value = string.charCodeAt(pos++);
-    if (value >= 0xd800 && value <= 0xdbff) {
-      // high surrogate
-      if (pos < len) {
-        var extra = string.charCodeAt(pos);
-        if ((extra & 0xfc00) === 0xdc00) {
-          ++pos;
-          value = ((value & 0x3ff) << 10) + (extra & 0x3ff) + 0x10000;
-        }
-      }
-      if (value >= 0xd800 && value <= 0xdbff) {
-        continue;  // drop lone surrogate
+    if (value >= 0xd800 && value <= 0xdfff) {
+      var extra = string.charCodeAt(pos);
+      if (value <= 0xdbff && (extra & 0xfc00) === 0xdc00) {
+        ++pos;
+        value = ((value & 0x3ff) << 10) + (extra & 0x3ff) + 0x10000;
+      } else {
+        value = 0xfffd;  // unpaired surrogate
       }
     }
 

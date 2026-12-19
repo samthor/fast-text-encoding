@@ -13,6 +13,8 @@ import { decodeFallback, encodeFallback } from './src/lowlevel.js';
 
 import test from 'node:test';
 import * as assert from 'node:assert';
+import { readFileSync } from 'node:fs';
+import { runInNewContext } from 'node:vm';
 
 /**
  * @param {boolean} isNative
@@ -49,6 +51,33 @@ export async function tests(isNative, TextEncoder, TextDecoder) {
         const buffer = new Uint8Array([104, 101, 108, 108, 111]);
         assert.strictEqual(dec.decode(buffer), 'hello', 'directly Uint8Array');
         assert.strictEqual(dec.decode(buffer.buffer), 'hello', 'pass underlying ArrayBuffer');
+      });
+
+      await test('UTF-8 boundary values', () => {
+        const bytes = Uint8Array.of(0xc2, 0x80, 0xe0, 0xa0, 0x80, 0xed, 0x9f, 0xbf,
+          0xf0, 0x90, 0x80, 0x80, 0xf4, 0x8f, 0xbf, 0xbf);
+        assert.strictEqual(dec.decode(bytes), '\u0080\u0800\ud7ff\ud800\udc00\udbff\udfff');
+      });
+
+      await test('truncated UTF-8', () => {
+        assert.strictEqual(dec.decode(Uint8Array.of(0xc2)), '\ufffd');
+        assert.strictEqual(dec.decode(Uint8Array.of(0xe2, 0x82)), '\ufffd');
+        assert.strictEqual(dec.decode(Uint8Array.of(0xf0, 0x90, 0x80)), '\ufffd');
+      });
+
+      await test('invalid continuations preserve the following character', () => {
+        assert.strictEqual(dec.decode(Uint8Array.of(0xc2, 0x41)), '\ufffdA');
+        assert.strictEqual(dec.decode(Uint8Array.of(0xe2, 0x82, 0xc2, 0xa2)), '\ufffd¢');
+        assert.strictEqual(dec.decode(Uint8Array.of(0xf0, 0x90, 0x80, 0x41)), '\ufffdA');
+      });
+
+      await test('invalid leading bytes, overlong encodings and non-scalars', () => {
+        assert.strictEqual(dec.decode(Uint8Array.of(0x80, 0xf5, 0xff)), '\ufffd\ufffd\ufffd');
+        assert.strictEqual(dec.decode(Uint8Array.of(0xc0, 0x80)), '\ufffd\ufffd');
+        assert.strictEqual(dec.decode(Uint8Array.of(0xe0, 0x9f, 0xbf)), '\ufffd\ufffd\ufffd');
+        assert.strictEqual(dec.decode(Uint8Array.of(0xed, 0xa0, 0x80)), '\ufffd\ufffd\ufffd');
+        assert.strictEqual(dec.decode(Uint8Array.of(0xf0, 0x8f, 0xbf, 0xbf)), '\ufffd\ufffd\ufffd\ufffd');
+        assert.strictEqual(dec.decode(Uint8Array.of(0xf4, 0x90, 0x80, 0x80)), '\ufffd\ufffd\ufffd\ufffd');
       });
 
       await test('non-8 backing', () => {
@@ -139,6 +168,12 @@ export async function tests(isNative, TextEncoder, TextDecoder) {
         assert.notEqual(enc, enc3);
       });
 
+      await test('unpaired surrogates', () => {
+        assert.deepEqual(enc.encode('\ud800\ud800'), Uint8Array.of(0xef, 0xbf, 0xbd, 0xef, 0xbf, 0xbd));
+        assert.deepEqual(enc.encode('\udc00A'), Uint8Array.of(0xef, 0xbf, 0xbd, 0x41));
+        assert.deepEqual(enc.encode('\ud800\ud800\udc00'), Uint8Array.of(0xef, 0xbf, 0xbd, 0xf0, 0x90, 0x80, 0x80));
+      });
+
       await test('ie11 .slice', () => {
         const originalSlice = Uint8Array.prototype.slice;
         try {
@@ -173,6 +208,15 @@ export async function tests(isNative, TextEncoder, TextDecoder) {
 }
 
 
+await test('a Buffer shim outside Node does not override UTF-8 handling', () => {
+  const scope = { Buffer, Uint8Array, process: { versions: {} } };
+  runInNewContext(readFileSync(new URL('./text.min.js', import.meta.url), 'utf8'), scope);
+
+  const encoded = new scope.TextEncoder().encode('\ud800\ud800');
+  assert.deepStrictEqual(encoded, Uint8Array.of(0xef, 0xbf, 0xbd, 0xef, 0xbf, 0xbd));
+  assert.strictEqual(new scope.TextDecoder().decode(Uint8Array.of(0xf0, 0x90, 0x80)), '\ufffd');
+});
+
 await test('always lowlevel', () => {
   const src = 'hello there ƒåcé zing';
 
@@ -188,14 +232,13 @@ await test('always lowlevel', () => {
 await tests(true, NativeTextEncoder, NativeTextDecoder);
 await tests(true, TextEncoder, TextDecoder);
 
-const originalBufferFrom = Buffer.from;
-let d;
+const originalBuffer = globalThis.Buffer;
 try {
   globalThis.scope = {};
-  Buffer.from = null;
-  d = await import('./src/polyfill.js');
-  console.warn('got Buffer.from', Buffer.from);
+  // Changing Buffer.from itself can break the Node test runner.
+  globalThis.Buffer = undefined;
+  await import('./src/polyfill.js');
 } finally {
-  Buffer.from = originalBufferFrom;
+  globalThis.Buffer = originalBuffer;
 }
 await tests(false, globalThis.scope.TextEncoder, globalThis.scope.TextDecoder);
